@@ -17,13 +17,20 @@ from typing import Tuple, Dict, Any, Optional, List, Union
 def _device_str(device: Union[torch.device, str]) -> str:
     """Normalized uppercase device string for comparison and logging. MPS variants → 'MPS'."""
     s = str(device).upper()
-    return 'MPS' if s.startswith('MPS') else s
+    if s.startswith("MPS"):
+        return "MPS"
+    if s.startswith("XPU"):
+        return "XPU"
+    return s
 
 
 def is_mps_available() -> bool:
     """Check if MPS (Apple Metal) backend is available."""
     return hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()
 
+def is_xpu_available() -> bool:
+    """Check if XPU backend is available."""
+    return hasattr(torch, 'xpu') and torch.xpu.is_available()
 
 def is_cuda_available() -> bool:
     """Check if CUDA backend is available."""
@@ -42,6 +49,8 @@ def get_gpu_backend() -> str:
         return 'cuda'
     if is_mps_available():
         return 'mps'
+    if is_xpu_available():
+        return 'xpu'
     return 'cpu'
 
 
@@ -61,7 +70,8 @@ def get_device_list(include_none: bool = False, include_cpu: bool = False) -> Li
     devs = []
     has_cuda = False
     has_mps = False
-    
+    has_xpu = False
+
     try:
         if is_cuda_available():
             devs += [f"cuda:{i}" for i in range(torch.cuda.device_count())]
@@ -76,6 +86,13 @@ def get_device_list(include_none: bool = False, include_cpu: bool = False) -> Li
     except Exception:
         pass
     
+    try:
+        if is_xpu_available():
+            devs.append("xpu")  # XPU doesn't use device indices
+            has_xpu = True
+    except Exception:
+        pass
+    
     # Build result list with optional prefixes
     result = []
     if include_none:
@@ -86,7 +103,7 @@ def get_device_list(include_none: bool = False, include_cpu: bool = False) -> Li
     # 2. Either CUDA is available OR MPS is not the only option
     # Rationale: On MPS-only systems with unified memory architecture,
     # CPU offloading is semantically meaningless as CPU and GPU share the same memory pool
-    if include_cpu and (has_cuda or not has_mps):
+    if include_cpu and (has_cuda or not has_mps or has_xpu):
         result.append("cpu")
     
     result.extend(devs)
@@ -118,8 +135,14 @@ def get_basic_vram_info(device: Optional[torch.device] = None) -> Dict[str, Any]
             mem = psutil.virtual_memory()
             free_memory = mem.total - mem.used
             total_memory = mem.total
+        elif is_xpu_available():
+            # XPU doesn't support per-device queries or mem_get_info
+            # Use system memory as proxy (similar to MPS)
+            mem = psutil.virtual_memory()
+            free_memory = mem.total - mem.used
+            total_memory = mem.total
         else:
-            return {"error": "No GPU backend available (CUDA/MPS)"}
+            return {"error": "No GPU backend available (CUDA/MPS/XPU)"}
         
         return {
             "free_gb": free_memory / (1024**3),
@@ -132,7 +155,12 @@ def get_basic_vram_info(device: Optional[torch.device] = None) -> Dict[str, Any]
 # Initial VRAM check at module load
 vram_info = get_basic_vram_info(device=None)
 if "error" not in vram_info:
-    backend = "MPS" if is_mps_available() else "CUDA"
+    if is_xpu_available():
+        backend = "XPU"
+    elif is_mps_available():
+        backend = "MPS"
+    else:
+        backend = "CUDA"
     print(f"📊 Initial {backend} memory: {vram_info['free_gb']:.2f}GB free / {vram_info['total_gb']:.2f}GB total")
 else:
     print(f"⚠️ Memory check failed: {vram_info['error']} - No available backend!")
@@ -168,6 +196,12 @@ def get_vram_usage(device: Optional[torch.device] = None, debug: Optional['Debug
             reserved = torch.mps.driver_allocated_memory() / (1024**3)
             # MPS doesn't track peak separately
             return allocated, reserved, allocated, reserved
+        elif is_xpu_available():
+            # MPS doesn't support per-device queries - uses global memory tracking
+            allocated = torch.xpu.memory_allocated() / (1024**3)
+            reserved = torch.xpu.memory_reserved() / (1024**3)
+            max_allocated = allocated  # XPU doesn't track peak separately
+            return allocated, reserved, max_allocated, max_allocated  # XPU doesn't support per-device queries - uses global memory tracking
     except Exception as e:
         if debug:
             debug.log(f"Failed to get VRAM usage: {e}", level="WARNING", category="memory", force=True)
@@ -269,10 +303,11 @@ def clear_memory(debug: Optional['Debug'] = None, deep: bool = False, force: boo
                 should_clear = True
                 if debug:
                     backend = "Unified Memory" if is_mps_available() else "VRAM"
+                    backend = "XPU" if (hasattr(torch, 'xpu') and torch.xpu.is_available()) else backend
                     debug.log(f"{backend} pressure: {mem_info['free_gb']:.2f}GB free of {mem_info['total_gb']:.2f}GB", category="memory")
         
         # For non-MPS systems, also check system RAM separately
-        if not should_clear and not is_mps_available():
+        if not should_clear and not is_mps_available() and not (hasattr(torch, 'xpu') and torch.xpu.is_available()):
             mem = psutil.virtual_memory()
             if mem.available < mem.total * 0.05:
                 should_clear = True
@@ -300,6 +335,8 @@ def clear_memory(debug: Optional['Debug'] = None, deep: bool = False, force: boo
         torch.cuda.ipc_collect()
     elif is_mps_available():
         torch.mps.empty_cache()
+    elif is_xpu_available():
+        torch.xpu.empty_cache()
     
     if debug:
         debug.end_timer(gpu_timer, "GPU cache clearing")
@@ -337,6 +374,16 @@ def clear_memory(debug: Optional['Debug'] = None, deep: bool = False, force: boo
                 
             elif is_mps_available():
                 # macOS with MPS
+                import ctypes  # Import only when needed
+                import ctypes.util
+                if _os_memory_lib is None:
+                    libc_path = ctypes.util.find_library('c')
+                    if libc_path:
+                        _os_memory_lib = ctypes.CDLL(libc_path)
+                
+                if _os_memory_lib:
+                    _os_memory_lib.sync()
+            elif hasattr(torch, 'xpu') and torch.xpu.is_available():
                 import ctypes  # Import only when needed
                 import ctypes.util
                 if _os_memory_lib is None:
@@ -561,14 +608,14 @@ def release_model_memory(model: Optional[torch.nn.Module], debug: Optional['Debu
         released_buffers = 0
         
         for param in model.parameters():
-            if param.is_cuda or param.is_mps:
+            if param.is_cuda or param.is_mps or param.is_xpu:
                 if param.numel() > 0:
                     param.data.set_()
                     released_params += 1
                 param.grad = None
                 
         for buffer in model.buffers():
-            if buffer.is_cuda or buffer.is_mps:
+            if buffer.is_cuda or buffer.is_mps or buffer.is_xpu:
                 if buffer.numel() > 0:
                     buffer.data.set_()
                     released_buffers += 1
@@ -766,7 +813,7 @@ def _handle_blockswap_model_movement(runner: Any, model: torch.nn.Module,
         # Check if any parameter is on GPU (for accurate logging)
         actual_source_device = None
         for param in model.parameters():
-            if param.device.type in ['cuda', 'mps']:
+            if param.device.type in ['cuda', 'mps', 'xpu']:
                 actual_source_device = param.device
                 break
         
@@ -916,7 +963,7 @@ def _standard_model_movement(model: torch.nn.Module, current_device: torch.devic
         cleared_count = 0
         for module in model.modules():
             if hasattr(module, 'memory') and module.memory is not None:
-                if torch.is_tensor(module.memory) and (module.memory.is_cuda or module.memory.is_mps):
+                if torch.is_tensor(module.memory) and (module.memory.is_cuda or module.memory.is_mps or module.memory.is_xpu):
                     module.memory = None
                     cleared_count += 1
         if cleared_count > 0 and debug:

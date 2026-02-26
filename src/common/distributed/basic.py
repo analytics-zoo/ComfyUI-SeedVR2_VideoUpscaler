@@ -43,6 +43,13 @@ def get_world_size() -> int:
     """
     return int(os.environ.get("WORLD_SIZE", "1"))
 
+def get_device() -> torch.device:
+    """
+    Get current rank device.
+    """
+    if hasattr(torch, 'xpu') and torch.xpu.is_available():
+        return torch.device("xpu")
+    return torch.device("cuda", get_local_rank())
 
 def get_device() -> torch.device:
     """

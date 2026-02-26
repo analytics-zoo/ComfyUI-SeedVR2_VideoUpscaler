@@ -27,7 +27,7 @@ def NaResize(
     max_resolution: int = 0,
     interpolation: InterpolationMode = InterpolationMode.BICUBIC,
 ):
-    Interpolation = InterpolationMode.BILINEAR if is_mps_available() else interpolation
+    Interpolation = InterpolationMode.BILINEAR if (is_mps_available() or (hasattr(torch, 'xpu') and torch.xpu.is_available())) else interpolation
     if mode == "area":
         return AreaResize(
             max_area=resolution**2,

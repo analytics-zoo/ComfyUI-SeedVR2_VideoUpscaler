@@ -760,6 +760,12 @@ class CompatibleDiT(torch.nn.Module):
                 self.debug.start_timer("_force_nadit_precision")
                 self._force_nadit_precision(target_dtype=self.compute_dtype)
                 self.debug.end_timer("_force_nadit_precision", "NaDiT parameters/buffers conversion")
+        if not skip_conversion and hasattr(torch, 'xpu') and torch.xpu.is_available():
+                if self.model_dtype != self.compute_dtype:
+                    self.debug.log(f"Converting NaDiT parameters/buffers to {self.compute_dtype} for XPU backend", category="setup", force=True)
+                    self.debug.start_timer("_force_nadit_precision")
+                    self._force_nadit_precision(target_dtype=self.compute_dtype)
+                    self.debug.end_timer("_force_nadit_precision", "NaDiT parameters/buffers conversion")
             
         # Apply RoPE stabilization for numerical stability
         self.debug.log(f"Stabilizing RoPE computations for numerical stability", category="setup")
@@ -798,6 +804,8 @@ class CompatibleDiT(torch.nn.Module):
                     if module.rope.freqs.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
                         if module.rope.freqs.device.type == "mps":
                             module.rope.freqs.data = module.rope.freqs.to("cpu").to(target_dtype).to("mps")
+                        elif module.rope.freqs.device.type == "xpu":
+                            module.rope.freqs.data = module.rope.freqs.to("cpu").to(target_dtype).to("xpu")
                         else:
                             module.rope.freqs.data = module.rope.freqs.to(target_dtype)
                         converted += 1
@@ -823,6 +831,11 @@ class CompatibleDiT(torch.nn.Module):
                     temp_converted = temp_cpu.to(target_dtype)
                     param.data = temp_converted.to("mps")
                     del temp_cpu, temp_converted
+                elif param.device.type == "xpu":
+                    temp_cpu = param.data.to("cpu")
+                    temp_converted = temp_cpu.to(target_dtype)
+                    param.data = temp_converted.to("xpu")
+                    del temp_cpu, temp_converted
                 else:
                     param.data = param.data.to(target_dtype)
                 converted_count += 1
@@ -837,6 +850,11 @@ class CompatibleDiT(torch.nn.Module):
                     temp_cpu = buffer.data.to("cpu")
                     temp_converted = temp_cpu.to(target_dtype)
                     buffer.data = temp_converted.to("mps")
+                    del temp_cpu, temp_converted
+                elif buffer.device.type == "xpu":
+                    temp_cpu = buffer.data.to("cpu")
+                    temp_converted = temp_cpu.to(target_dtype)
+                    buffer.data = temp_converted.to("xpu")
                     del temp_cpu, temp_converted
                 else:
                     buffer.data = buffer.data.to(target_dtype)

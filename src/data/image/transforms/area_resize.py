@@ -34,6 +34,8 @@ class AreaResize:
         self.interpolation = interpolation
         if is_mps_available():
             self.interpolation = InterpolationMode.BILINEAR
+        if hasattr(torch, 'xpu') and torch.xpu.is_available():
+            self.interpolation = InterpolationMode.BILINEAR
 
     def __call__(self, image: Union[torch.Tensor, Image.Image]):
 
@@ -51,7 +53,7 @@ class AreaResize:
 
         resized_height, resized_width = round(height * scale), round(width * scale)
 
-        antialias = not (isinstance(image, torch.Tensor) and image.device.type == 'mps')
+        antialias = not (isinstance(image, torch.Tensor) and image.device.type in ('mps', 'xpu'))
         return TVF.resize(
             image,
             size=(resized_height, resized_width),
