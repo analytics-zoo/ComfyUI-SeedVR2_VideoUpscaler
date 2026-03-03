@@ -660,7 +660,10 @@ if not os.environ.get("SEEDVR2_OPTIMIZATIONS_LOGGED"):
         print("💡 For best performance: pip install sageattention flash-attn triton")
     else:
         icon = "⚡" if num_available >= 2 else "⚠️ "
-        print(f"{icon} SeedVR2 optimizations check: SageAttention {sage_status} | Flash Attention {flash_status} | Triton {triton_status}")
+        if torch.xpu.is_available():
+            print(f"⚡ SeedVR2 optimizations check: Triton {triton_status}")
+        else:
+            print(f"{icon} SeedVR2 optimizations check: SageAttention {sage_status} | Flash Attention {flash_status} | Triton {triton_status}")
         
         # Build install suggestions for missing packages
         missing = []
